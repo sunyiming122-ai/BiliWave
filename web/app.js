@@ -432,21 +432,31 @@ async function selectVideoQualityQn(qn, label) {
   }
 }
 
-function hotReloadCurrentStream() {
+let resumePosition = 0;
+let recoveryAttempts = 0;
+let lastPosition = 0;
+let lastProgressAt = 0;
+let recoveryTimer = null;
+
+function cancelRecovery() {
+  clearTimeout(recoveryTimer);
+  recoveryTimer = null;
+}
+
+function hotReloadCurrentStream(recovering = false) {
+  cancelRecovery();
   const tid = state.currentTrackId;
   if (!tid) return;
-  const pos = audio.currentTime || 0;
-  const wasPaused = audio.paused;
+  resumePosition = resumePosition || audio.currentTime || 0;
+  const shouldPlay = recovering || !audio.paused;
+  lastProgressAt = performance.now();
+  lastPosition = resumePosition;
   const qn = Number(state.settings.preferredQn || 0);
   const hr = state.settings.enableHiRes !== false ? 1 : 0;
   audio.src = `/api/stream/${tid}?qn=${qn}&hires=${hr}&t=${Date.now()}`;
   audio.load();
-  audio.addEventListener("loadedmetadata", function onSeekOnce() {
-    audio.removeEventListener("loadedmetadata", onSeekOnce);
-    if (pos > 0 && pos < (audio.duration || 99999)) audio.currentTime = pos;
-    if (!wasPaused) audio.play().catch(() => {});
-  });
-  setTimeout(() => fetchCurrentTrackQualities(tid), 400);
+  if (shouldPlay) audio.play().catch(() => {});
+  if (!recovering) setTimeout(() => fetchCurrentTrackQualities(tid), 400);
 }
 
 $("hiResToggleBtn").onclick = async (e) => {
@@ -1032,6 +1042,9 @@ async function playQueueIndex(idx) {
   state.currentIndex = idx;
   const track = state.queue[idx];
   state.currentTrackId = track.id;
+  cancelRecovery();
+  resumePosition = recoveryAttempts = lastPosition = 0;
+  lastProgressAt = performance.now();
   state.isLoading = true;
   renderAll();
 
@@ -1056,6 +1069,7 @@ async function playQueueIndex(idx) {
     renderAll();
     setTimeout(refreshLibraryMeta, 3500);
   } catch (err) {
+    if (err.name === "AbortError" || track.id !== state.currentTrackId) return;
     state.isLoading = false;
     state.isPlaying = false;
     renderAll();
@@ -1088,7 +1102,14 @@ function togglePlayPause() {
   if (state.settings.visualizer || (state.settings.volumeNorm && state.settings.volumeNorm !== "off")) {
     syncAudioProcessing();
   }
-  if (audio.paused) audio.play().catch(() => {});
+  if (recoveryTimer !== null) {
+    cancelRecovery();
+    state.isLoading = state.isPlaying = false;
+    renderDock();
+  } else if (audio.error || recoveryAttempts >= 2 && audio.paused) {
+    recoveryAttempts = 0;
+    hotReloadCurrentStream(true);
+  } else if (audio.paused) audio.play().catch(() => {});
   else audio.pause();
 }
 
@@ -1136,6 +1157,7 @@ function updateTrimProgressMarkers() {
 }
 
 audio.addEventListener("play", () => {
+  lastProgressAt = performance.now();
   state.isPlaying = true;
   state.isLoading = false;
   if (state.mvMode && state.sheetOpen && mvVideo.src) {
@@ -1147,6 +1169,7 @@ audio.addEventListener("play", () => {
   renderAll();
 });
 audio.addEventListener("pause", () => {
+  state.isLoading = recoveryTimer !== null;
   state.isPlaying = false;
   if (!mvVideo.paused) mvVideo.pause();
   renderAll();
@@ -1156,7 +1179,51 @@ audio.addEventListener("seeked", () => {
     mvVideo.currentTime = audio.currentTime || 0;
   }
 });
-audio.addEventListener("waiting", () => { state.isLoading = true; renderDock(); });
+function recoverPlayback() {
+  if (recoveryAttempts >= 2) {
+    audio.pause();
+    state.isPlaying = state.isLoading = false;
+    renderDock();
+    showToast("播放中断，请检查网络后点击播放重试");
+    return;
+  }
+  recoveryAttempts++;
+  hotReloadCurrentStream(true);
+}
+
+// A stalled download can still have buffered audio. Only reload if playback stops advancing.
+setInterval(() => {
+  if (!state.currentTrackId || audio.paused || audio.ended || audio.error || isDraggingProgress) return;
+  const now = performance.now();
+  if (audio.currentTime !== lastPosition && !resumePosition) {
+    if (audio.currentTime > lastPosition && !audio.seeking) recoveryAttempts = 0;
+    lastPosition = audio.currentTime;
+    lastProgressAt = now;
+  } else if (now - lastProgressAt >= 15000) {
+    recoverPlayback();
+  }
+}, 1000);
+
+audio.addEventListener("error", () => {
+  if (!audio.error || !state.currentTrackId) return;
+  // Edge can set paused before dispatching a network error. A failed reload
+  // may then report SRC_NOT_SUPPORTED when the proxy returns HTTP 502.
+  const networkError = audio.error.code === MediaError.MEDIA_ERR_NETWORK;
+  const failedReload = recoveryAttempts > 0 && audio.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+  if ((networkError && state.isPlaying) || failedReload) {
+    if (recoveryAttempts >= 2) return recoverPlayback();
+    resumePosition = resumePosition || audio.currentTime;
+    state.isLoading = true;
+    renderDock();
+    cancelRecovery();
+    recoveryTimer = setTimeout(recoverPlayback, recoveryAttempts ? 7000 : 2000);
+  } else {
+    state.isPlaying = state.isLoading = false;
+    renderDock();
+    showToast("音频加载失败，点击播放重试");
+  }
+});
+audio.addEventListener("waiting", () => { state.isLoading = !audio.paused; renderDock(); });
 audio.addEventListener("playing", () => { state.isLoading = false; state.isPlaying = true; renderDock(); });
 audio.addEventListener("loadedmetadata", () => {
   const track = state.tracks.find((t) => t.id === state.currentTrackId);
@@ -1169,9 +1236,11 @@ audio.addEventListener("loadedmetadata", () => {
       body: JSON.stringify({ duration: track.duration }),
     }).catch(() => {});
   }
-  if (track && track.trimStart > 0 && audio.currentTime < track.trimStart) {
-    audio.currentTime = track.trimStart;
-  }
+  const start = Math.max(track?.trimStart || 0, resumePosition);
+  resumePosition = 0;
+  if (start > audio.currentTime && start < (audio.duration || Infinity)) audio.currentTime = start;
+  lastPosition = audio.currentTime;
+  lastProgressAt = performance.now();
   updateTrimProgressMarkers();
 });
 
@@ -1477,7 +1546,10 @@ function updateSystemMediaSession(track) {
       artwork: [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }],
     });
     navigator.mediaSession.setActionHandler("play", () => audio.play().catch(() => {}));
-    navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+    navigator.mediaSession.setActionHandler("pause", () => {
+      if (recoveryTimer !== null) togglePlayPause();
+      else audio.pause();
+    });
     navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
     navigator.mediaSession.setActionHandler("nexttrack", () => playNext(true));
     navigator.mediaSession.setActionHandler("seekto", (d) => {
@@ -1881,7 +1953,12 @@ function openTrackContextMenu(e, track) {
       showToast("已从歌单移出");
     } else if (cmd === "delete") {
       await api(`/api/tracks/${track.id}`, { method: "DELETE" });
-      if (state.currentTrackId === track.id) { audio.pause(); state.currentTrackId = null; }
+      if (state.currentTrackId === track.id) {
+        cancelRecovery();
+        audio.pause();
+        state.currentTrackId = null;
+        state.isLoading = state.isPlaying = false;
+      }
       await loadLibrary();
       showToast("已删除曲目");
     }
